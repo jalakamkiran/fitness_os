@@ -368,6 +368,9 @@ class RfcommTransport(
                 socket = sock
                 input = sock.inputStream
                 output = sock.outputStream
+                // Count stays until disconnect. An EOF without disconnect keeps the
+                // process flag set so a second engine does not open another socket.
+                OpenRfcommSockets.markOpen()
                 Log.i(
                     TAG,
                     "RFCOMM connected mac=${redactMac(mac)} secure=$usedSecureSocket gen=$generation",
@@ -464,6 +467,7 @@ class RfcommTransport(
             output?.close()
         } catch (_: Exception) {
         }
+        val hadSocket = socket != null
         try {
             socket?.close()
         } catch (_: Exception) {
@@ -471,6 +475,7 @@ class RfcommTransport(
         input = null
         output = null
         socket = null
+        if (hadSocket) OpenRfcommSockets.markClosed()
         if (emitState) {
             emit(mapOf("type" to "connection_state", "state" to "disconnected"))
         }

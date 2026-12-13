@@ -251,6 +251,16 @@ class HuaweiLink {
     _setState(LinkState.disconnected);
   }
 
+  Future<bool> isProcessSocketOpen() => _channel.isProcessSocketOpen();
+
+  Future<bool> isProcessSyncBusy() => _channel.isProcessSyncBusy();
+
+  Future<String> requestCompanionAssociation(String mac) {
+    return _channel.requestCompanionAssociation(mac);
+  }
+
+  Future<void> disassociateCompanion() => _channel.disassociateCompanion();
+
   /// Gate B radio call. Requires authenticated session (`connected` or
   /// `gateAIncomplete`). Product unlock is enforced by workout_history.
   ///

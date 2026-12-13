@@ -1,5 +1,6 @@
 package com.example.fitness_os
 
+import android.content.Intent
 import android.os.Bundle
 import com.example.fitness_os.huawei.HuaweiBtPlugin
 import io.flutter.embedding.android.FlutterActivity
@@ -30,6 +31,14 @@ class MainActivity : FlutterActivity() {
         val plugin = HuaweiBtPlugin(applicationContext) { this }
         plugin.register(flutterEngine)
         huaweiPlugin = plugin
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val handled = huaweiPlugin?.onActivityResult(requestCode, resultCode) == true
+        if (!handled) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     override fun onRequestPermissionsResult(

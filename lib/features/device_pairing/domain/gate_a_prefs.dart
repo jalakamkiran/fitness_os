@@ -64,6 +64,17 @@ abstract final class GateAPrefs {
   /// Unix ms of last Home-observed successful sync pass.
   static const homeLastSyncAtMs = 'home_last_sync_at_ms';
 
+  /// Unix ms when a background watch pass last started a connect.
+  static const lastBackgroundWatchAttemptMs =
+      'last_background_watch_attempt_ms';
+
+  /// Unix ms of the last background pass whose started pipes all returned Right.
+  static const lastBackgroundWatchSyncMs = 'last_background_watch_sync_ms';
+
+  /// Set after the one-time companion association dialog is answered.
+  static const companionAssociationRequested =
+      'companion_association_requested';
+
   /// JSON list of meal metadata (FoodMeal index).
   static const foodMealsIndexJson = 'food_meals_index_json';
   /// Side-file subdir for meal photos: {dayKey}/{mealId}.jpg
