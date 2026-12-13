@@ -31,8 +31,12 @@ class BackgroundSyncWorker(
     @Volatile
     private var syncChannel: MethodChannel? = null
 
+    private val triggerName: String =
+        inputData.getString(BackgroundSyncPolicy.triggerKey)
+            ?: BackgroundSyncPolicy.periodic
+
     override suspend fun doWork(): Result {
-        if (AppForeground.isResumed) {
+        if (!BackgroundSyncPolicy.shouldStartEngine(AppForeground.isResumed)) {
             return Result.success()
         }
 
@@ -68,6 +72,8 @@ class BackgroundSyncWorker(
                             }
                             result.success(null)
                         }
+                        "trigger" -> result.success(triggerName)
+                        "appResumed" -> result.success(AppForeground.isResumed)
                         else -> result.notImplemented()
                     }
                 }
@@ -81,10 +87,12 @@ class BackgroundSyncWorker(
 
             val payload = withTimeoutOrNull(SYNC_TIMEOUT_MS) {
                 doneDeferred.await()
-            } ?: return Result.retry()
-
-            val ok = payload["ok"] as? Boolean ?: false
-            return if (ok) Result.success() else Result.retry()
+            }
+            return if (BackgroundSyncPolicy.workerResult(payload) == "retry") {
+                Result.retry()
+            } else {
+                Result.success()
+            }
         } catch (_: Exception) {
             return Result.retry()
         } finally {
@@ -121,9 +129,16 @@ class BackgroundSyncWorker(
         }
 
         fun schedule(context: Context) {
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
-                .build()
+            if (BackgroundSyncPolicy.usesForegroundService) {
+                return
+            }
+            val constraints = if (BackgroundSyncPolicy.requiresNetwork) {
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            } else {
+                Constraints.Builder().build()
+            }
 
             val syncWork = PeriodicWorkRequestBuilder<BackgroundSyncWorker>(
                 SYNC_INTERVAL_HOURS,
@@ -141,7 +156,7 @@ class BackgroundSyncWorker(
 
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 syncWork,
             )
         }

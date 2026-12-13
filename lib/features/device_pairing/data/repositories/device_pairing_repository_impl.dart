@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:fitness_os/core/error/failures.dart';
+import 'package:fitness_os/core/huawei/background_watch_sync.dart';
 import 'package:fitness_os/core/huawei/fos_huawei_log.dart';
 import 'package:fitness_os/core/huawei/huawei_link.dart';
 import 'package:fitness_os/core/utils/either.dart';
@@ -193,6 +195,12 @@ class DevicePairingRepositoryImpl implements DevicePairingRepository {
       await _prefs.remove(GateAPrefs.gateARebootOk);
       await _prefs.remove(GateAPrefs.gateABtToggleOk);
       await _prefs.remove(GateAPrefs.gateAPassed);
+      await clearCompanionAssociationRequest(_prefs);
+      try {
+        await _link.disassociateCompanion();
+      } catch (_) {
+        // A missing companion binding must not fail Forget.
+      }
       await _prefs.remove(GateAPrefs.lastSyncCursor);
       await _prefs.remove(GateAPrefs.lastActivitySyncCursor);
       await _prefs.remove(GateAPrefs.activitySyncImplVersion);
@@ -436,6 +444,7 @@ class DevicePairingRepositoryImpl implements DevicePairingRepository {
       await _prefs.setBool(GateAPrefs.gateAPassed, true);
       status = status.copyWith(passed: true);
       _link.markGateAPassed();
+      unawaited(_maybeRequestCompanionAssociation());
     }
     return Right(status);
   }
@@ -451,7 +460,8 @@ class DevicePairingRepositoryImpl implements DevicePairingRepository {
       
       // Transition link state to connected
       _link.markGateAPassed();
-      
+      unawaited(_maybeRequestCompanionAssociation());
+
       FosHuaweiLog.i(
         'Gate A auto-marked as passed after session ready',
         op: 'gate',
@@ -462,6 +472,27 @@ class DevicePairingRepositoryImpl implements DevicePairingRepository {
         error: e,
         op: 'gate',
       );
+    }
+  }
+
+  /// One-time system association dialog. Decline and a missing activity stay quiet.
+  Future<void> _maybeRequestCompanionAssociation() async {
+    try {
+      final outcome = await requestWatchCompanionAssociation(
+        alreadyRequested:
+            _prefs.getBool(GateAPrefs.companionAssociationRequested) ?? false,
+        askNative: () async {
+          final remembered = await loadRemembered();
+          if (remembered == null) return 'unavailable';
+          return _link.requestCompanionAssociation(remembered.mac);
+        },
+      );
+      if (outcome == CompanionAssociationOutcome.accepted ||
+          outcome == CompanionAssociationOutcome.declined) {
+        await _prefs.setBool(GateAPrefs.companionAssociationRequested, true);
+      }
+    } catch (_) {
+      // The hourly pass stays scheduled either way.
     }
   }
 }

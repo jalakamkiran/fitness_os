@@ -2,7 +2,12 @@ package com.example.fitness_os.huawei
 
 import android.Manifest
 import android.app.Activity
+import android.companion.AssociationRequest
+import android.companion.BluetoothDeviceFilter
+import android.companion.CompanionDeviceManager
+import android.companion.ObservingDevicePresenceRequest
 import android.content.Context
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -24,7 +29,9 @@ class HuaweiBtPlugin(
         const val METHOD_CHANNEL = "fitness_os/huawei_bt"
         const val EVENT_CHANNEL = "fitness_os/huawei_bt_events"
         private const val PERMISSION_REQUEST = 4811
+        private const val ASSOCIATION_REQUEST = 4812
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val processSyncLock = HuaweiSyncLock()
     }
 
     private var eventSink: EventChannel.EventSink? = null
@@ -33,7 +40,10 @@ class HuaweiBtPlugin(
     private var session: HuaweiSession? = null
     private var permissionResult: MethodChannel.Result? = null
     private val sessionIo = Executors.newSingleThreadExecutor()
-    private val syncLock = HuaweiSyncLock()
+    private val syncLock: HuaweiSyncLock
+        get() = processSyncLock
+    private var pendingAssociation: MethodChannel.Result? = null
+    private var pendingAssociationMac: String? = null
 
     fun register(engine: FlutterEngine) {
         MethodChannel(engine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
@@ -495,6 +505,20 @@ class HuaweiBtPlugin(
                     result.success(null)
                 }
                 "lastSocketSecure" -> result.success(transport?.lastSocketSecure())
+                "isProcessSocketOpen" -> result.success(OpenRfcommSockets.anyOpen())
+                "isProcessSyncBusy" -> result.success(syncLock.isHeld)
+                "requestCompanionAssociation" -> {
+                    val mac = call.argument<String>("mac")
+                    if (mac.isNullOrBlank()) {
+                        result.success("unavailable")
+                    } else {
+                        requestCompanionAssociation(mac, result)
+                    }
+                }
+                "disassociateCompanion" -> {
+                    disassociateCompanion()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         } catch (e: SecurityException) {
@@ -579,5 +603,149 @@ class HuaweiBtPlugin(
     private fun isDebuggable(): Boolean {
         return (appContext.applicationInfo.flags and
             android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    fun onActivityResult(requestCode: Int, resultCode: Int): Boolean {
+        if (requestCode != ASSOCIATION_REQUEST) return false
+        val mac = pendingAssociationMac
+        pendingAssociationMac = null
+        if (resultCode == Activity.RESULT_OK) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && mac != null) {
+                val manager = appContext.getSystemService(CompanionDeviceManager::class.java)
+                if (manager != null) observePresence(manager, mac)
+            }
+            completeAssociation("accepted")
+        } else {
+            completeAssociation("declined")
+        }
+        return true
+    }
+
+    private fun requestCompanionAssociation(mac: String, result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            result.success("unavailable")
+            return
+        }
+        val activity = activityProvider()
+        if (activity == null) {
+            result.success("unavailable")
+            return
+        }
+        val manager = activity.getSystemService(CompanionDeviceManager::class.java)
+        if (manager == null) {
+            result.success("unavailable")
+            return
+        }
+        if (alreadyAssociated(manager, mac)) {
+            observePresence(manager, mac)
+            result.success("already")
+            return
+        }
+        if (pendingAssociation != null) {
+            result.success("unavailable")
+            return
+        }
+        pendingAssociation = result
+        pendingAssociationMac = mac
+        val request = AssociationRequest.Builder()
+            .addDeviceFilter(BluetoothDeviceFilter.Builder().setAddress(mac).build())
+            .setSingleDevice(true)
+            .build()
+        val callback = object : CompanionDeviceManager.Callback() {
+            override fun onDeviceFound(chooserLauncher: IntentSender) {
+                try {
+                    activity.startIntentSenderForResult(
+                        chooserLauncher,
+                        ASSOCIATION_REQUEST,
+                        null,
+                        0,
+                        0,
+                        0,
+                    )
+                } catch (_: Exception) {
+                    completeAssociation("declined")
+                }
+            }
+
+            override fun onFailure(error: CharSequence?) {
+                completeAssociation("declined")
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                manager.associate(request, activity.mainExecutor, callback)
+            } else {
+                @Suppress("DEPRECATION")
+                manager.associate(request, callback, null)
+            }
+        } catch (_: Exception) {
+            completeAssociation("declined")
+        }
+    }
+
+    private fun completeAssociation(outcome: String) {
+        mainHandler.post {
+            val pending = pendingAssociation ?: return@post
+            pendingAssociation = null
+            pending.success(outcome)
+        }
+    }
+
+    private fun alreadyAssociated(manager: CompanionDeviceManager, mac: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                manager.myAssociations.any { info ->
+                    info.deviceMacAddress?.toString()?.equals(mac, ignoreCase = true) == true
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                manager.associations.any { it.equals(mac, ignoreCase = true) }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun observePresence(manager: CompanionDeviceManager, mac: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        try {
+            if (Build.VERSION.SDK_INT >= 36) {
+                val id = manager.myAssociations.firstOrNull { info ->
+                    info.deviceMacAddress?.toString()?.equals(mac, ignoreCase = true) == true
+                }?.id
+                if (id != null) {
+                    val request = ObservingDevicePresenceRequest.Builder()
+                        .setAssociationId(id)
+                        .build()
+                    manager.startObservingDevicePresence(request)
+                    return
+                }
+            }
+            @Suppress("DEPRECATION")
+            manager.startObservingDevicePresence(mac)
+        } catch (_: Exception) {
+            // Presence is best-effort. The hourly pass remains the guarantee.
+        }
+    }
+
+    private fun disassociateCompanion() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = appContext.getSystemService(CompanionDeviceManager::class.java) ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                for (info in manager.myAssociations) {
+                    manager.disassociate(info.id)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val addresses = manager.associations.toList()
+                for (address in addresses) {
+                    @Suppress("DEPRECATION")
+                    manager.disassociate(address)
+                }
+            }
+        } catch (_: Exception) {
+            // Forget still clears the Dart request flag.
+        }
     }
 }
