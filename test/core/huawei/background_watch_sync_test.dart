@@ -46,6 +46,7 @@ void main() {
         );
         expect(prefs.getInt(GateAPrefs.lastBackgroundWatchSyncMs), isNotNull);
         expect(prefs.getInt(GateAPrefs.homeLastSyncAtMs), isNotNull);
+        expect(prefs.getString(GateAPrefs.homeLastSyncStatus), 'ok');
       },
     );
 
@@ -65,6 +66,7 @@ void main() {
       );
       expect(prefs.getInt(GateAPrefs.lastBackgroundWatchSyncMs), isNotNull);
       expect(prefs.getInt(GateAPrefs.homeLastSyncAtMs), isNotNull);
+      expect(prefs.getString(GateAPrefs.homeLastSyncStatus), 'ok');
     });
 
     test('02:00 with a success two hours ago does not connect', () async {
@@ -159,12 +161,13 @@ void main() {
       expect(env.order, ['connect', 'workouts', 'disconnect']);
     });
 
-    test('attempt ten minutes ago does not connect', () async {
+    test('attempt inside the gap does not connect', () async {
       final env = _Env(prefs);
       await env.seedIncremental();
+      final insideGap = backgroundWatchAttemptGap ~/ 2;
       await prefs.setInt(
         GateAPrefs.lastBackgroundWatchAttemptMs,
-        env.now.subtract(const Duration(minutes: 10)).millisecondsSinceEpoch,
+        env.now.subtract(insideGap).millisecondsSinceEpoch,
       );
 
       final result = await env.sync.run(BackgroundWatchTrigger.periodic);
@@ -369,6 +372,29 @@ void main() {
       },
     );
 
+    test(
+      'gateAIncomplete after Ready still pulls when Gate A prefs passed',
+      () async {
+        // Mirrors production: reconnect sets gateAIncomplete before the
+        // pairing repo auto-marks connected — BG must not skip the pipes.
+        final env = _Env(prefs);
+        await env.seedIncremental();
+        env.connectBody = (mark) async {
+          env.order.add('connect');
+          env.connectCalls++;
+          mark();
+          env.linkState = LinkState.gateAIncomplete;
+        };
+
+        final result = await env.sync.run(BackgroundWatchTrigger.periodic);
+
+        expect(result.watchSynced, isTrue);
+        expect(result.skip, isNull);
+        expect(env.order, ['connect', 'workouts', 'vitals', 'disconnect']);
+        expect(prefs.getInt(GateAPrefs.lastBackgroundWatchSyncMs), isNotNull);
+      },
+    );
+
     test('aborted before connect does not open a socket', () async {
       final env = _Env(prefs)..aborted = true;
       await env.seedIncremental();
@@ -393,11 +419,11 @@ void main() {
       expect(env.transactions.single.trigger, 'presence');
     });
 
-    test('presence five minutes after an attempt does not connect', () async {
+    test('presence inside the gap after an attempt does not connect', () async {
       final env = _Env(prefs);
       await env.seedIncremental();
       final stamp = env.now
-          .subtract(const Duration(minutes: 5))
+          .subtract(backgroundWatchAttemptGap ~/ 2)
           .millisecondsSinceEpoch;
       await prefs.setInt(GateAPrefs.lastBackgroundWatchAttemptMs, stamp);
       await prefs.setInt(GateAPrefs.lastBackgroundWatchSyncMs, stamp);
@@ -497,7 +523,6 @@ void main() {
       () async {
         var pushes = 0;
         var watches = 0;
-        var foregroundStarts = 0;
         final result = await runBackgroundSync(
           backendEnabled: false,
           aborted: () => false,
@@ -513,18 +538,18 @@ void main() {
             );
           },
           reconcile: () async {},
-          startForegroundService: () async {
-            foregroundStarts++;
-          },
         );
 
         expect(watches, 1);
         expect(pushes, 0);
-        expect(foregroundStarts, 0);
         expect(backgroundSyncDonePayload(result), {
           'ok': true,
           'watchSynced': true,
           'pushed': 0,
+          'skip': null,
+          'hardFailure': false,
+          'connectFailed': false,
+          'aborted': false,
         });
       },
     );
@@ -574,21 +599,51 @@ void main() {
       },
     );
 
-    test('entry never starts a foreground service', () async {
-      var starts = 0;
+    test('onWatchFinished fires before backend push', () async {
+      final order = <String>[];
       await runBackgroundSync(
-        backendEnabled: false,
+        backendEnabled: true,
         aborted: () => false,
-        runWatchPass: () async =>
-            const BackgroundWatchPassResult(watchSynced: false),
-        push: () async =>
-            const PushOutcome(trigger: SyncTrigger.background, ok: true),
-        reconcile: () async {},
-        startForegroundService: () async {
-          starts++;
+        runWatchPass: () async {
+          order.add('watch');
+          return const BackgroundWatchPassResult(watchSynced: true);
+        },
+        push: () async {
+          order.add('push');
+          return const PushOutcome(trigger: SyncTrigger.background, ok: true);
+        },
+        reconcile: () async {
+          order.add('reconcile');
+        },
+        onWatchFinished: (watchOnly) async {
+          order.add('watchFinished');
+          expect(watchOnly.watchSynced, isTrue);
+          expect(watchOnly.pushed, 0);
         },
       );
-      expect(starts, 0);
+      expect(order, ['watch', 'watchFinished', 'push', 'push', 'reconcile']);
+    });
+
+    test('connect failure skips backend push', () async {
+      var pushes = 0;
+      final result = await runBackgroundSync(
+        backendEnabled: true,
+        aborted: () => false,
+        runWatchPass: () async => const BackgroundWatchPassResult(
+          watchSynced: false,
+          hardFailure: true,
+          connectFailed: true,
+        ),
+        push: () async {
+          pushes++;
+          return const PushOutcome(trigger: SyncTrigger.background, ok: true);
+        },
+        reconcile: () async {},
+      );
+      expect(pushes, 0);
+      expect(result.hardFailure, isTrue);
+      expect(result.connectFailed, isTrue);
+      expect(result.pushed, 0);
     });
   });
 }

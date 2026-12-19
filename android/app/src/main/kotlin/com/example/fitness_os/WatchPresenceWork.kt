@@ -2,31 +2,22 @@ package com.example.fitness_os
 
 import android.content.Context
 import androidx.work.ExistingWorkPolicy
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
-import androidx.work.workDataOf
 
 /**
- * One presence wake. A second appear while this work is queued does not start another session.
+ * Legacy presence→WM enqueue path. Presence now starts
+ * [WatchSyncForegroundService] directly; this remains for tests / diagnostics
+ * and is not the product primary path.
  */
 object WatchPresenceWork {
     const val uniqueName = "WatchPresenceSync"
 
     fun enqueuePolicy(): ExistingWorkPolicy = ExistingWorkPolicy.KEEP
 
+    @Deprecated(
+        message = "Presence starts WatchSyncForegroundService directly",
+        replaceWith = ReplaceWith("WatchSyncForegroundService.start(context, BackgroundSyncPolicy.presence)"),
+    )
     fun enqueue(context: Context) {
-        if (BackgroundSyncPolicy.usesForegroundService) {
-            return
-        }
-        val request = OneTimeWorkRequestBuilder<BackgroundSyncWorker>()
-            .setInputData(
-                workDataOf(BackgroundSyncPolicy.triggerKey to BackgroundSyncPolicy.presence),
-            )
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            uniqueName,
-            enqueuePolicy(),
-            request,
-        )
+        WatchSyncForegroundService.start(context, BackgroundSyncPolicy.presence)
     }
 }

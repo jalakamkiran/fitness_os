@@ -12,7 +12,13 @@ import 'package:fitness_os/features/vitals/domain/repositories/vitals_repository
 
 const watchBackgroundSyncFeature = 'watch_background_sync';
 
-const backgroundWatchAttemptGap = Duration(minutes: 20);
+/// TEMP for device testing (pairs with Android `USE_FAST_TEST_SCHEDULE`).
+/// Set false before shipping — restores the 20-minute production gap.
+const bool useFastBackgroundWatchGaps = true;
+
+const backgroundWatchAttemptGap = useFastBackgroundWatchGaps
+    ? Duration(minutes: 1)
+    : Duration(minutes: 20);
 const backgroundWatchNightGap = Duration(hours: 6);
 
 enum BackgroundWatchTrigger { periodic, presence }
@@ -43,11 +49,15 @@ class BackgroundWatchPassResult {
     required this.watchSynced,
     this.skip,
     this.hardFailure = false,
+    this.connectFailed = false,
   });
 
   final bool watchSynced;
   final BackgroundWatchSkip? skip;
   final bool hardFailure;
+
+  /// Reconnect / session-never-ready — drives residual tray copy (not pipe errors).
+  final bool connectFailed;
 }
 
 class WatchSyncCapture {
@@ -133,9 +143,13 @@ class BackgroundWatchSync {
   Future<BackgroundWatchPassResult> run(BackgroundWatchTrigger trigger) async {
     final early = _skipReason();
     if (early != null) {
+      // ignore: avoid_print — adb: flutter / FOS_BG
+      print('[FOS_BG] watch pass skip=${early.name}');
       await addBreadcrumb(early.name);
       return BackgroundWatchPassResult(watchSynced: false, skip: early);
     }
+    // ignore: avoid_print
+    print('[FOS_BG] watch pass begin trigger=${trigger.name}');
 
     final pullWorkouts = _workoutIncremental;
     final pullVitals = _activityIncremental;
@@ -167,6 +181,7 @@ class BackgroundWatchSync {
         passResult = const BackgroundWatchPassResult(
           watchSynced: false,
           hardFailure: true,
+          connectFailed: true,
         );
       }
 
@@ -178,14 +193,23 @@ class BackgroundWatchSync {
             watchSynced: false,
             skip: BackgroundWatchSkip.aborted,
           );
-        } else if (!isAutoSyncSessionReady(linkState())) {
+        } else if (!_sessionReadyForPull()) {
           status = 'notReady';
+          // ignore: avoid_print
+          print(
+            '[FOS_BG] FAIL stage=session_ready linkState=${linkState()}',
+          );
           await addBreadcrumb(BackgroundWatchSkip.sessionNotReady.name);
           passResult = const BackgroundWatchPassResult(
             watchSynced: false,
             skip: BackgroundWatchSkip.sessionNotReady,
+            connectFailed: true,
           );
         } else {
+          // ignore: avoid_print
+          print(
+            '[FOS_BG] session ready — pulling pipes linkState=${linkState()}',
+          );
           final pulled = await _pullPipes(
             trigger: trigger,
             pullWorkouts: pullWorkouts,
@@ -243,6 +267,16 @@ class BackgroundWatchSync {
       return BackgroundWatchSkip.socketOpen;
     }
     return null;
+  }
+
+  /// After auth Ready, [HuaweiLink] is [LinkState.gateAIncomplete] until the
+  /// pairing repo auto-marks Gate A. FG one-shot must wait for
+  /// [LinkState.connected]; BG already required [gateAPassed] and must pull
+  /// on the encrypted session (same as [HuaweiLink.sessionReady]).
+  bool _sessionReadyForPull() {
+    final state = linkState();
+    if (isAutoSyncSessionReady(state)) return true;
+    return gateAPassed() && state == LinkState.gateAIncomplete;
   }
 
   bool get _workoutIncremental {
@@ -359,12 +393,21 @@ class BackgroundWatchSync {
       final stamp = now().millisecondsSinceEpoch;
       await prefs.setInt(GateAPrefs.lastBackgroundWatchSyncMs, stamp);
       await prefs.setInt(GateAPrefs.homeLastSyncAtMs, stamp);
+      // Home treats this as the last successful pass (parity with syncNow).
+      await prefs.setString(GateAPrefs.homeLastSyncStatus, 'ok');
+      await addBreadcrumb('stamped');
+      // ignore: avoid_print
+      print('[FOS_BG] stamped watchSynced=true homeLastSyncAtMs=$stamp');
       return const _PipeOutcome(
         status: 'ok',
         result: BackgroundWatchPassResult(watchSynced: true),
       );
     }
 
+    // ignore: avoid_print
+    print(
+      '[FOS_BG] pipes done watchSynced=false failed=$failed started=$started',
+    );
     return _PipeOutcome(
       status: failed ? 'error' : 'ok',
       result: BackgroundWatchPassResult(

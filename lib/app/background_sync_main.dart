@@ -23,11 +23,19 @@ class BackgroundEntryResult {
     required this.ok,
     required this.watchSynced,
     required this.pushed,
+    this.skip,
+    this.hardFailure = false,
+    this.connectFailed = false,
+    this.aborted = false,
   });
 
   final bool ok;
   final bool watchSynced;
   final int pushed;
+  final String? skip;
+  final bool hardFailure;
+  final bool connectFailed;
+  final bool aborted;
 }
 
 Map<String, Object?> backgroundSyncDonePayload(BackgroundEntryResult result) {
@@ -35,34 +43,71 @@ Map<String, Object?> backgroundSyncDonePayload(BackgroundEntryResult result) {
     'ok': result.ok,
     'watchSynced': result.watchSynced,
     'pushed': result.pushed,
+    'skip': result.skip,
+    'hardFailure': result.hardFailure,
+    'connectFailed': result.connectFailed,
+    'aborted': result.aborted,
   };
 }
 
-/// Watch pass first. Backend push stays behind it and cannot schedule another reconnect.
+Map<String, Object?> backgroundWatchFinishedPayload(BackgroundEntryResult result) {
+  return {
+    'ok': result.ok,
+    'watchSynced': result.watchSynced,
+    'pushed': 0,
+    'skip': result.skip,
+    'hardFailure': result.hardFailure,
+    'connectFailed': result.connectFailed,
+    'aborted': result.aborted,
+  };
+}
+
+/// Watch/local first. Backend push is best-effort after local and must not
+/// keep a connectedDevice FGS up (native detaches on [onWatchFinished]).
+///
+/// Sticky forever-FGS is still forbidden from this Dart entry — the short-lived
+/// sync FGS is owned by native Companion Device presence.
 Future<BackgroundEntryResult> runBackgroundSync({
   required bool backendEnabled,
   required bool Function() aborted,
   required Future<BackgroundWatchPassResult> Function() runWatchPass,
   required Future<PushOutcome> Function() push,
   required Future<void> Function() reconcile,
-  Future<void> Function()? startForegroundService,
+  Future<void> Function(BackgroundEntryResult watchOnly)? onWatchFinished,
 }) async {
-  // R10: this entry never starts a sticky foreground service.
-  const foregroundStarts = 0;
-  if (foregroundStarts != 0) {
-    await startForegroundService?.call();
-  }
+  // Short-lived connectedDevice FGS is native/CDS-owned. This entry never
+  // starts a sticky companion FGS.
 
   var watchSynced = false;
+  var hardFailure = false;
+  var connectFailed = false;
+  String? skip;
   try {
     final watch = await runWatchPass();
     watchSynced = watch.watchSynced;
+    hardFailure = watch.hardFailure;
+    connectFailed = watch.connectFailed;
+    skip = watch.skip?.name;
   } catch (_) {
     watchSynced = false;
+    hardFailure = true;
+    connectFailed = true;
   }
 
+  final watchOnly = BackgroundEntryResult(
+    ok: true,
+    watchSynced: watchSynced,
+    pushed: 0,
+    skip: skip,
+    hardFailure: hardFailure,
+    connectFailed: connectFailed,
+    aborted: aborted() || skip == BackgroundWatchSkip.aborted.name,
+  );
+  await onWatchFinished?.call(watchOnly);
+
   var pushed = 0;
-  if (backendEnabled && !aborted()) {
+  // Backend only after local success; connect failure must not schedule reconnect.
+  if (backendEnabled && !aborted() && watchSynced && !hardFailure) {
     try {
       final first = await push();
       final second = await push();
@@ -77,6 +122,10 @@ Future<BackgroundEntryResult> runBackgroundSync({
     ok: true,
     watchSynced: watchSynced,
     pushed: pushed,
+    skip: skip,
+    hardFailure: hardFailure,
+    connectFailed: connectFailed,
+    aborted: aborted() || skip == BackgroundWatchSkip.aborted.name,
   );
 }
 
@@ -123,6 +172,14 @@ Future<void> backgroundSyncMain() async {
         if (!GetIt.I.isRegistered<BackendSyncService>()) return;
         await GetIt.I<BackendSyncService>().reconcileIfDue();
       },
+      onWatchFinished: (watchOnly) async {
+        try {
+          await channel.invokeMethod<void>(
+            'watchPassFinished',
+            backgroundWatchFinishedPayload(watchOnly),
+          );
+        } catch (_) {}
+      },
     );
   } catch (error, stackTrace) {
     await SentrySyncInstrumentation.captureWatchBackgroundException(
@@ -133,6 +190,11 @@ Future<void> backgroundSyncMain() async {
     );
   }
 
+  // ignore: avoid_print — visible under `adb logcat -s flutter FOS_BG`
+  print(
+    '[FOS_BG] dart done ok=${result.ok} watchSynced=${result.watchSynced} '
+    'pushed=${result.pushed} skip=${result.skip} hardFailure=${result.hardFailure}',
+  );
   try {
     await channel.invokeMethod<void>('done', backgroundSyncDonePayload(result));
   } catch (_) {}
@@ -203,6 +265,13 @@ Future<void> _connectRemembered({
 }) async {
   await pairing.startLink();
   try {
+    // Live re-check: FG lifecycle may have opened RFCOMM after the pass
+    // skipReasons snapshot.
+    if (await _readFlag(link.isProcessSocketOpen)) {
+      // ignore: avoid_print
+      print('[FOS_BG] FAIL stage=reconnect reason=socket_already_open');
+      throw const WatchReconnectFailure();
+    }
     final reconnect = await pairing.reconnectRemembered().timeout(
       const Duration(seconds: 90),
     );

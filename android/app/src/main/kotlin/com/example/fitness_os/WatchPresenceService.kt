@@ -4,11 +4,12 @@ import android.companion.AssociationInfo
 import android.companion.CompanionDeviceService
 import android.companion.DevicePresenceEvent
 import android.os.Build
+import android.util.Log
 import androidx.annotation.RequiresApi
 
 /**
- * Wakes the same background pass when the associated watch appears.
- * Disappear does nothing, and this service does not post a notification.
+ * Thin Companion Device presence bridge (Gadgetbridge-shaped).
+ * Starts the short-lived sync FGS synchronously; does not run RFCOMM here.
  */
 @RequiresApi(Build.VERSION_CODES.S)
 class WatchPresenceService : CompanionDeviceService() {
@@ -18,7 +19,7 @@ class WatchPresenceService : CompanionDeviceService() {
             DevicePresenceEvent.EVENT_BLE_APPEARED,
             DevicePresenceEvent.EVENT_BT_CONNECTED,
             DevicePresenceEvent.EVENT_SELF_MANAGED_APPEARED,
-            -> enqueue()
+            -> startSyncFgs()
             else -> Unit
         }
     }
@@ -26,30 +27,37 @@ class WatchPresenceService : CompanionDeviceService() {
     @Deprecated("Deprecated in Java")
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     override fun onDeviceAppeared(associationInfo: AssociationInfo) {
-        enqueue()
+        startSyncFgs()
     }
 
     @Deprecated("Deprecated in Java")
     override fun onDeviceAppeared(address: String) {
-        enqueue()
+        startSyncFgs()
     }
 
     @Deprecated("Deprecated in Java")
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
-        // Leave a foreground socket alone.
+        // Leave a foreground UI socket / in-flight FGS alone.
     }
 
     @Deprecated("Deprecated in Java")
     override fun onDeviceDisappeared(address: String) {
-        // Leave a foreground socket alone.
+        // Leave a foreground UI socket / in-flight FGS alone.
     }
 
-    private fun enqueue() {
+    private fun startSyncFgs() {
         try {
-            WatchPresenceWork.enqueue(this)
-        } catch (_: Exception) {
-            // Presence is best-effort. The hourly pass remains the guarantee.
+            WatchSyncForegroundService.start(
+                this,
+                BackgroundSyncPolicy.presence,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "fgs_denied ${e.javaClass.simpleName}")
         }
+    }
+
+    companion object {
+        private const val TAG = "FOS_BG"
     }
 }

@@ -11,13 +11,17 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // KEEP-schedule only — do not abort here. Aborting/REPLACE onCreate
+        // races WorkManager and tears down an in-flight watch pass before
+        // Dart can stamp SharedPreferences / merge vitals for Home.
         BackgroundSyncWorker.schedule(applicationContext)
-        BackgroundSyncWorker.abortIfRunning()
     }
 
     override fun onResume() {
         super.onResume()
         AppForeground.isResumed = true
+        // UI owns the RFCOMM socket while visible; stop Worker + FGS pass.
+        WatchSyncForegroundService.abort(applicationContext)
         BackgroundSyncWorker.abortIfRunning()
     }
 

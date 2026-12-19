@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="watch_sync_channel_name">Watch sync</string>
+    <string name="watch_sync_channel_description">Short-lived status while Fathom syncs your watch</string>
+    <string name="watch_sync_notif_syncing">Syncing watch…</string>
+    <string name="watch_sync_notif_connect_failed">Couldn\'t connect to watch</string>
+    <string name="watch_sync_notif_timed_out">Sync timed out</string>
+    <string name="watch_sync_notif_dismiss">Dismiss</string>
+    <string name="watch_sync_notif_open">Open Fathom</string>
+</resources>
