@@ -157,6 +157,35 @@ abstract final class SentrySyncInstrumentation {
     'kind',
   };
 
+  static const watchBackgroundFeature = 'watch_background_sync';
+
+  /// Soft background-watch skip. Outcome only — never an Issue.
+  static Future<void> addWatchPassBreadcrumb(String outcome) {
+    return addBackendSyncBreadcrumb(
+      'watch_pass',
+      data: {'outcome': outcome},
+    );
+  }
+
+  /// Hard background-watch failure. Tags only — no hint map, no message body.
+  static Future<void> captureWatchBackgroundException({
+    required Object error,
+    required StackTrace stackTrace,
+    required String trigger,
+    required String stage,
+  }) async {
+    if (!Sentry.isEnabled) return;
+    await Sentry.captureException(
+      error,
+      stackTrace: stackTrace,
+      withScope: (scope) {
+        scope.setTag('feature', watchBackgroundFeature);
+        scope.setTag('trigger', trigger);
+        scope.setTag('stage', stage);
+      },
+    );
+  }
+
   static Future<void> addBackendSyncBreadcrumb(
     String stage, {
     Map<String, Object?> data = const {},

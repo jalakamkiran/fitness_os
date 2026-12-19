@@ -1,129 +1,109 @@
 package com.example.fitness_os
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
+import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
-import com.example.fitness_os.huawei.HuaweiBtPlugin
-import io.flutter.FlutterInjector
-import io.flutter.embedding.engine.FlutterEngine
-import io.flutter.embedding.engine.dart.DartExecutor
-import io.flutter.plugin.common.MethodChannel
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
+/**
+ * WorkManager schedule/backup path. Runs the shared watch pass under a wake
+ * lock and never cold-promotes to FGS.
+ */
 class BackgroundSyncWorker(
     context: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
 
-    @Volatile
-    private var syncChannel: MethodChannel? = null
+    private val triggerName: String =
+        inputData.getString(BackgroundSyncPolicy.triggerKey)
+            ?: BackgroundSyncPolicy.periodic
 
     override suspend fun doWork(): Result {
-        if (AppForeground.isResumed) {
+        // Hardcoded: never promote this worker to FGS from a cold start.
+        check(!BackgroundSyncPolicy.workerPromotesToForegroundService) {
+            "WM must not promote to FGS"
+        }
+
+        val result = try {
+            if (!BackgroundSyncPolicy.shouldStartEngine(AppForeground.isResumed)) {
+                Log.i(TAG, "skip — app resumed")
+                Result.success()
+            } else {
+                runWatchPass()
+            }
+        } catch (e: CancellationException) {
+            Log.w(TAG, "cancel trigger=$triggerName")
+            throw e
+        } catch (_: Exception) {
+            Result.retry()
+        }
+
+        if (useFastTestSchedule &&
+            BackgroundSyncPolicy.shouldChainNextTestPass(isCancelled = false)
+        ) {
+            scheduleNextTestPass(applicationContext)
             return Result.success()
         }
-
-        var engine: FlutterEngine? = null
-        val doneDeferred = CompletableDeferred<Map<String, Any?>>()
-
-        try {
-            running = this
-
-            withContext(Dispatchers.Main) {
-                val ctx = applicationContext
-                val loader = FlutterInjector.instance().flutterLoader()
-                loader.startInitialization(ctx)
-                loader.ensureInitializationComplete(ctx, null)
-
-                engine = FlutterEngine(ctx)
-                val huawei = HuaweiBtPlugin(ctx) { null }
-                huawei.register(engine!!)
-
-                val channel = MethodChannel(
-                    engine!!.dartExecutor.binaryMessenger,
-                    CHANNEL,
-                )
-                syncChannel = channel
-                channel.setMethodCallHandler { call, result ->
-                    when (call.method) {
-                        "done" -> {
-                            @Suppress("UNCHECKED_CAST")
-                            val payload =
-                                (call.arguments as? Map<String, Any?>) ?: emptyMap()
-                            if (!doneDeferred.isCompleted) {
-                                doneDeferred.complete(payload)
-                            }
-                            result.success(null)
-                        }
-                        else -> result.notImplemented()
-                    }
-                }
-
-                val entrypoint = DartExecutor.DartEntrypoint(
-                    loader.findAppBundlePath(),
-                    DART_ENTRYPOINT,
-                )
-                engine!!.dartExecutor.executeDartEntrypoint(entrypoint)
-            }
-
-            val payload = withTimeoutOrNull(SYNC_TIMEOUT_MS) {
-                doneDeferred.await()
-            } ?: return Result.retry()
-
-            val ok = payload["ok"] as? Boolean ?: false
-            return if (ok) Result.success() else Result.retry()
-        } catch (_: Exception) {
-            return Result.retry()
-        } finally {
-            syncChannel = null
-            withContext(Dispatchers.Main) {
-                engine?.destroy()
-            }
-            if (running === this) {
-                running = null
-            }
-        }
+        return result
     }
 
-    fun abort() {
-        mainHandler.post {
-            syncChannel?.invokeMethod("abort", null)
+    private suspend fun runWatchPass(): Result {
+        val runner = WatchPassRunner(
+            appContext = applicationContext,
+            triggerName = triggerName,
+            holdWakeLock = true,
+        )
+        val pass = runner.run()
+        if (!pass.claimed) {
+            return Result.success()
+        }
+        return if (BackgroundSyncPolicy.workerResult(pass.payload) == "retry") {
+            Result.retry()
+        } else {
+            Result.success()
         }
     }
 
     companion object {
-        private const val CHANNEL = "fathom/background_sync"
-        private const val DART_ENTRYPOINT = "backgroundSyncMain"
+        private const val TAG = "FOS_BG"
         private const val WORK_NAME = "BackendSyncWork"
         private const val SYNC_INTERVAL_HOURS = 1L
-        private const val SYNC_TIMEOUT_MS = 8 * 60 * 1000L
 
-        private val mainHandler = Handler(Looper.getMainLooper())
-
-        @Volatile
-        var running: BackgroundSyncWorker? = null
+        /**
+         * TEMP for device testing. WorkManager will not honor a 2-minute
+         * [PeriodicWorkRequest], so we chain one-shots instead.
+         * Set false before shipping (restores hourly periodic).
+         */
+        const val useFastTestSchedule = true
+        private const val TEST_INTERVAL_MINUTES = 2L
 
         fun abortIfRunning() {
-            running?.abort()
+            WatchPassRegistry.abortIfRunning()
         }
 
         fun schedule(context: Context) {
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.CONNECTED)
-                .build()
+            val constraints = testConstraints()
+            val wm = WorkManager.getInstance(context)
+            if (useFastTestSchedule) {
+                val syncWork = oneShotTestRequest(constraints)
+                wm.enqueueUniqueWork(
+                    WORK_NAME,
+                    BackgroundSyncPolicy.ensureTestPassEnqueuePolicy(),
+                    syncWork,
+                )
+                Log.i(TAG, "ensure one-shot in ${TEST_INTERVAL_MINUTES}m (test, keep)")
+                return
+            }
 
             val syncWork = PeriodicWorkRequestBuilder<BackgroundSyncWorker>(
                 SYNC_INTERVAL_HOURS,
@@ -139,12 +119,49 @@ class BackgroundSyncWorker(
                 )
                 .build()
 
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+            wm.enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 syncWork,
             )
         }
+
+        /** After a test pass settles — enqueue the next delayed one-shot. */
+        fun scheduleNextTestPass(context: Context) {
+            if (!useFastTestSchedule) {
+                schedule(context)
+                return
+            }
+            val constraints = testConstraints()
+            val syncWork = oneShotTestRequest(constraints)
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                WORK_NAME,
+                BackgroundSyncPolicy.nextTestPassEnqueuePolicy(),
+                syncWork,
+            )
+            Log.i(TAG, "scheduled next one-shot in ${TEST_INTERVAL_MINUTES}m (test)")
+        }
+
+        private fun testConstraints(): Constraints {
+            return if (BackgroundSyncPolicy.requiresNetwork) {
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            } else {
+                Constraints.Builder().build()
+            }
+        }
+
+        private fun oneShotTestRequest(constraints: Constraints) =
+            OneTimeWorkRequestBuilder<BackgroundSyncWorker>()
+                .setInitialDelay(TEST_INTERVAL_MINUTES, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.MIN_BACKOFF_MILLIS,
+                    TimeUnit.MILLISECONDS,
+                )
+                .build()
 
         fun cancel(context: Context) {
             WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)

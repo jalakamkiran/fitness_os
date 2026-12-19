@@ -70,6 +70,30 @@ class HuaweiBtChannel {
 
   Future<void> disconnect() => _method.invokeMethod<void>('disconnect');
 
+  /// True when any RFCOMM socket in this process is already open.
+  Future<bool> isProcessSocketOpen() async {
+    final open = await _method.invokeMethod<bool>('isProcessSocketOpen');
+    return open ?? false;
+  }
+
+  /// True when the process-wide sync lock is held.
+  Future<bool> isProcessSyncBusy() async {
+    final busy = await _method.invokeMethod<bool>('isProcessSyncBusy');
+    return busy ?? false;
+  }
+
+  /// System companion dialog. Returns accepted, declined, already, or unavailable.
+  Future<String> requestCompanionAssociation(String mac) async {
+    final outcome = await _method.invokeMethod<String>(
+      'requestCompanionAssociation',
+      {'mac': mac},
+    );
+    return outcome ?? 'unavailable';
+  }
+
+  Future<void> disassociateCompanion() =>
+      _method.invokeMethod<void>('disassociateCompanion');
+
   Future<bool?> lastSocketSecure() =>
       _method.invokeMethod<bool>('lastSocketSecure');
 
